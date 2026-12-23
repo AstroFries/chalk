@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chalk-notes"
+version = "0.1.0"
+description = "Local recording to traceable LaTeX lecture notes, for humans and agents"
+readme = "README.md"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+classifiers = ["Operating System :: POSIX", "Programming Language :: Python :: 3"]
+
+[project.scripts]
+chalk = "chalk.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
