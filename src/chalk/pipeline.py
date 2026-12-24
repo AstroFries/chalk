@@ -1,6 +1,7 @@
 """Orchestration. A provider is injected explicitly; importing Chalk never contacts one."""
 
 import json
+import math
 import re
 from collections import Counter
 from pathlib import Path
@@ -13,6 +14,7 @@ from .workspace import Lecture, REVIEWED, TODO, atomic, digest, issues
 
 DEFAULT_MODEL = 'gemini-helium-medium'
 REVIEW_MODEL = 'gemini-4-neon-high'
+MEDIA_BUDGET = 15 * 1024 * 1024  # Raw bytes (~20 MiB base64), safely under agy's 24 MiB request limit.
 
 
 class Provider(Protocol):
@@ -70,11 +72,92 @@ def _body(text: str) -> str:
     return text.strip() + '\n'
 
 
-def _preserve(old: str, new: str, *, review: bool = False) -> None:
-    for pattern in (r'\\label\{[^}]+\}', r'\\ts\{[^}]+\}'):
-        lost = Counter(re.findall(pattern, old)) - Counter(re.findall(pattern, new))
-        if lost:
-            raise ValueError(f'Edit lost labels or timestamps: {list(lost)}')
+_TS_SPAN = re.compile(r'^\s*(\d+(?::\d+){1,2})\s*(?:(?:--|[-–—~])\s*(\d+(?::\d+){1,2}))?\s*$')
+
+
+def _clock(text: str) -> int | None:
+    parts = text.split(':')
+    if len(parts) == 2:
+        m, s = map(int, parts)
+        return m * 60 + s if s < 60 else None
+    if len(parts) == 3:
+        h, m, s = map(int, parts)
+        return h * 3600 + m * 60 + s if m < 60 and s < 60 else None
+    return None
+
+
+def _span(token: str) -> tuple[int, int] | None:
+    match = _TS_SPAN.fullmatch(token[4:-1])
+    if not match:
+        return None
+    start = _clock(match[1])
+    end = start if match[2] is None else _clock(match[2])
+    if start is None or end is None or end < start:
+        return None
+    return start, end
+
+
+def _lost_timestamps(old: str, new: str, *, extend: bool = False, max_end: float | None = None) -> list[str]:
+    old_tokens = re.findall(r'\\ts\{[^}]+\}', old)
+    new_tokens = re.findall(r'\\ts\{[^}]+\}', new)
+    remaining_new = Counter(new_tokens)
+    unmatched_old = []
+    for token in old_tokens:
+        if remaining_new[token]:
+            remaining_new[token] -= 1
+        else:
+            unmatched_old.append(token)
+    if not unmatched_old:
+        return []
+    pool = [span for token in remaining_new.elements() if (span := _span(token)) is not None]
+    limit = None if max_end is None else math.ceil(max_end) + 5
+    old_spans, lost = [], []
+    for token in unmatched_old:
+        span = _span(token)
+        if span is None:
+            lost.append(token)
+        else:
+            old_spans.append((span, token))
+    if not old_spans:
+        return lost
+
+    def covers(old_span: tuple[int, int], new_span: tuple[int, int]) -> bool:
+        if new_span == old_span:
+            return True
+        if not extend:
+            return False
+        s0, e0 = old_span
+        s1, e1 = new_span
+        if s1 > s0 or e1 < e0:
+            return False
+        return limit is None or e1 <= max(e0, limit)
+
+    matched_new: dict[int, int] = {}
+
+    def assign(i: int, seen: set[int]) -> bool:
+        for j, new_span in enumerate(pool):
+            if j in seen or not covers(old_spans[i][0], new_span):
+                continue
+            seen.add(j)
+            if j not in matched_new or assign(matched_new[j], seen):
+                matched_new[j] = i
+                return True
+        return False
+
+    for i, (_, token) in enumerate(old_spans):
+        if not assign(i, set()):
+            lost.append(token)
+    return lost
+
+
+def _preserve(old: str, new: str, *, review: bool = False,
+              extend: bool = False, max_end: float | None = None) -> None:
+    lost = Counter(re.findall(r'\\label\{[^}]+\}', old)) - Counter(re.findall(r'\\label\{[^}]+\}', new))
+    if lost:
+        raise ValueError(f'Edit lost labels or timestamps: {list(lost)}')
+    lost_ts = _lost_timestamps(old, new, extend=extend, max_end=max_end)
+    if lost_ts:
+        raise ValueError(f'Edit lost labels or timestamps: {lost_ts}')
     for pattern in ((REVIEWED,) if review else (TODO, REVIEWED)):
         if Counter(pattern.findall(old)) - Counter(pattern.findall(new)):
             raise ValueError('Edit lost an existing review marker')
@@ -96,15 +179,31 @@ def _limit(max_segments: int | None, timeout: int):
         raise ValueError('Timeout and segment limit must be positive')
 
 
+def _media_bytes(root: Path, files: list[str]) -> int:
+    return sum((root / name).stat().st_size for name in files if (root / name).is_file())
+
+
+def _retryable_runtime(exc: RuntimeError, *, had_conversation: bool) -> bool:
+    low = str(exc).lower()
+    if any(term in low for term in (
+        'quota', 'login', 'unauthenticated', 'unauthorized', 'permission',
+        'could not start agy', 'non-read tool', 'unrequested file', 'outside the lecture cache',
+    )):
+        return False
+    if not had_conversation and ('media budget' in low or 'media exceeds limit' in low):
+        return False
+    return True
+
+
 def generate(lecture: Lecture, provider: Provider, *, model: str = DEFAULT_MODEL,
              max_segments: int | None = None, compact_threshold: int = 190_000,
-             timeout: int = 420) -> dict:
+             timeout: int = 420, retries: int = 2) -> dict:
     """Continue at the first missing fragment. Resume from disk, not a vendor session ID."""
     _limit(max_segments, timeout)
-    if compact_threshold < 0:
-        raise ValueError('Compact threshold must be non-negative')
+    if compact_threshold < 0 or retries < 0:
+        raise ValueError('Compact threshold and retries must be non-negative')
     written = []
-    conversation, context = None, 0
+    conversation, context, media_bytes = None, 0, 0
     with lecture.lock():
         bodies = lecture.bodies()
         if bodies:
@@ -116,27 +215,49 @@ def generate(lecture: Lecture, provider: Provider, *, model: str = DEFAULT_MODEL
             if len(written) == max_segments:
                 break
             lecture.extract(seg)
+            files = prompts.materials([seg])
+            seg_bytes = _media_bytes(lecture.media, files)
+            if conversation and media_bytes + seg_bytes > MEDIA_BUDGET:
+                conversation, context, media_bytes = None, 0, 0
             if conversation and compact_threshold and context >= compact_threshold:
-                compact = provider.compact(cwd=lecture.media, model=model, conversation=conversation, timeout=timeout)
-                _record(lecture, 'compact', i, model, compact)
-                if not compact.compacted:
-                    raise RuntimeError('Provider did not confirm a checkpoint')
-                conversation = compact.conversation or conversation
-            previous, prompt = _context(lecture, seg, bodies)
-            reply = _request(lecture, provider, 'generate', i, model, timeout, prompt,
-                             prompts.materials([seg]), conversation)
-            replacement, text, state = prompts.unpack(reply.text)
-            changes = {i: _body(text)}
-            if replacement is not None:
-                if not previous:
-                    raise ValueError('No prior content to revise')
-                j, old = previous
-                changes[j] = _body(replacement)
-                _preserve(old, changes[j])
-            lecture.check(bodies | changes, i)
+                try:
+                    compact = provider.compact(cwd=lecture.media, model=model, conversation=conversation, timeout=timeout)
+                    _record(lecture, 'compact', i, model, compact)
+                    if not compact.compacted:
+                        raise RuntimeError('Provider did not confirm a checkpoint')
+                    conversation = compact.conversation or conversation
+                    media_bytes = 0
+                except RuntimeError:
+                    # Disk handoff already carries full continuity; fall back to a fresh session.
+                    conversation, context, media_bytes = None, 0, 0
+            previous, base_prompt = _context(lecture, seg, bodies)
+            prompt = base_prompt
+            for attempt in range(retries + 1):
+                had_conversation = conversation is not None
+                try:
+                    reply = _request(lecture, provider, 'generate', i, model, timeout, prompt, files, conversation)
+                    replacement, text, state = prompts.unpack(reply.text)
+                    changes = {i: _body(text)}
+                    if replacement is not None:
+                        if not previous:
+                            raise ValueError('No prior content to revise')
+                        j, old = previous
+                        changes[j] = _body(replacement)
+                        _preserve(old, changes[j], extend=True, max_end=seg['end'])
+                    lecture.check(bodies | changes, i)
+                    break
+                except (RuntimeError, ValueError) as exc:
+                    if attempt == retries or (
+                        isinstance(exc, RuntimeError) and not _retryable_runtime(exc, had_conversation=had_conversation)
+                    ):
+                        raise
+                    conversation, context, media_bytes = None, 0, 0
+                    prompt = (f'{base_prompt}\n\n注意：上次尝试未通过校验（{exc}）。'
+                              '请务必用 read_file 逐一读取上方列出的全部待读素材（一张都不能跳过），并严格按标记格式输出合法 LaTeX。')
             lecture.commit(changes, bodies)
             lecture.remember(i, bodies[i], state)
             conversation, context = reply.conversation, reply.context
+            media_bytes = (media_bytes + seg_bytes) if conversation else 0
             written.append(i)
         return {'generated': written, **lecture.status()}
 
@@ -171,7 +292,7 @@ def review(lecture: Lecture, provider: Provider, *, indices=None, model: str = R
             result = _request(lecture, provider, 'review', i, model, timeout, prompt, files)
             body = _body(prompts.reviewed(result.text))
             original = bodies[i]
-            _preserve(original, body, review=True)
+            _preserve(original, body, review=True, extend=True, max_end=nearby[-1]['end'])
             if TODO.search(body):
                 raise ValueError(f'Segment {i} still has unresolved TODOs')
             before = TODO.sub('', original)
@@ -194,11 +315,13 @@ def polish(lecture: Lecture, provider: Provider, *, model: str = REVIEW_MODEL,
         prompt = '\n'.join([prompts.POLISH, note, *(f'<!-- SEGMENT {i} -->{b}<!-- END -->' for i, b in bodies.items())])
         result = _request(lecture, provider, 'polish', None, model, timeout, prompt, [])
         changes = {i: _body(text) for i, text in prompts.polished(result.text).items()}
-        for i, text in changes.items():
-            lecture.segment(i)
-            _preserve(bodies[i], text)
-            if bodies[i].count(r'\uncertain{') > text.count(r'\uncertain{'):
-                raise ValueError(f'Segment {i}: polish removed uncertainty markers')
         if changes:
+            for i in changes:
+                lecture.segment(i)
+            old_all = '\n'.join(bodies[i] for i in sorted(changes))
+            new_all = '\n'.join(changes[i] for i in sorted(changes))
+            _preserve(old_all, new_all)
+            if old_all.count(r'\uncertain{') > new_all.count(r'\uncertain{'):
+                raise ValueError('polish removed uncertainty markers')
             _proof(lecture, bodies, changes, template)
         return {'changed': sorted(changes), **lecture.status()}

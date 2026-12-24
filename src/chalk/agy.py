@@ -122,13 +122,16 @@ class Agy:
         cmd.append(f"-p={prompt}")
         try:
             proc = subprocess.run(cmd, cwd=root, timeout=timeout, stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except subprocess.TimeoutExpired:
             raise RuntimeError("agy timed out") from None
         except (OSError, ValueError):
             raise RuntimeError("Could not start agy; check the executable and working directory") from None
         if proc.returncode:
-            raise RuntimeError(f"agy exited with status {proc.returncode}")
+            detail = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()
+            detail = " ".join(detail.splitlines()[-5:])[:400]
+            msg = f"agy exited with status {proc.returncode}"
+            raise RuntimeError(f"{msg}: {detail}" if detail else msg)
         try:
             reply = _parse(proc.stdout, root, missing, compact)
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
